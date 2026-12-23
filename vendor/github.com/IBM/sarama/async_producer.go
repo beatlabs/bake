@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/eapache/go-resiliency/breaker"
@@ -115,6 +117,11 @@ type asyncProducer struct {
 	// mirroring Kafka's RecordAccumulator.
 	muter *partitionMuter
 
+	// done is closed on shutdown so a retryBatch goroutine blocked handing a muted
+	// batch to a broker can release the mute and fail instead of waiting forever.
+	done   chan struct{}
+	closed atomic.Bool
+
 	metricsRegistry metrics.Registry
 }
 
@@ -219,18 +226,13 @@ func (m *partitionMuter) waitUntilMuted(set *produceSet) bool {
 	return true
 }
 
-func (m *partitionMuter) awaitUnmuteChan(set *produceSet) (<-chan struct{}, bool) {
-	if set == nil || set.empty() {
-		return nil, false
-	}
-
+// nextUnmuteSignal returns the channel that the next unmute (or close) will
+// close.
+func (m *partitionMuter) nextUnmuteSignal() <-chan struct{} {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	if !m.isAnyMuted(set) {
-		return nil, false
-	}
-	return m.unmuteSignal, true
+	return m.unmuteSignal
 }
 
 // unmute decrements the in-flight counter for all partitions in the set.
@@ -314,6 +316,7 @@ func newAsyncProducer(client Client) (AsyncProducer, error) {
 		input:           make(chan *ProducerMessage),
 		successes:       make(chan *ProducerMessage),
 		retries:         make(chan *ProducerMessage),
+		done:            make(chan struct{}),
 		brokers:         make(map[*Broker]*brokerProducer),
 		brokerRefs:      make(map[*brokerProducer]int),
 		txnmgr:          txnmgr,
@@ -892,15 +895,6 @@ func (pp *partitionProducer) dispatch() {
 			continue
 		}
 
-		// Now that we know we have a broker to actually try and send this message to, generate the sequence
-		// number for it.
-		// All messages being retried (sent or not) have already had their retry count updated
-		// Also, ignore "special" syn/fin messages used to sync the brokerProducer and the topicProducer.
-		if pp.parent.conf.Producer.Idempotent && msg.retries == 0 && msg.flags == 0 {
-			msg.sequenceNumber, msg.producerEpoch = pp.parent.txnmgr.getAndIncrementSequenceNumber(msg.Topic, msg.Partition)
-			msg.hasSequence = true
-		}
-
 		if pp.parent.IsTransactional() {
 			pp.parent.txnmgr.maybeAddPartitionToCurrentTxn(pp.topic, pp.partition)
 		}
@@ -939,10 +933,6 @@ func (pp *partitionProducer) flushRetryBuffers() {
 		}
 
 		for _, msg := range pp.retryState[pp.highWatermark].buf {
-			if pp.parent.conf.Producer.Idempotent && msg.retries == 0 && msg.flags == 0 && !msg.hasSequence {
-				msg.sequenceNumber, msg.producerEpoch = pp.parent.txnmgr.getAndIncrementSequenceNumber(msg.Topic, msg.Partition)
-				msg.hasSequence = true
-			}
 			pp.brokerProducer.input <- msg
 		}
 
@@ -1021,6 +1011,13 @@ func (p *asyncProducer) newBrokerProducer(broker *Broker) *brokerProducer {
 			if p.IsTransactional() {
 				// Add partition to tx before sending current batch
 				err := p.txnmgr.publishTxnPartitions()
+				if err == nil && !p.txnmgr.allPartitionsInTxn(set) {
+					// Never send records for a partition the coordinator has not
+					// added. This can happen when AddPartitionsToTxn failed and the
+					// transaction is being aborted. The records would sit outside
+					// any transaction and could leave it hanging on the broker.
+					err = ErrTransactionNotReady
+				}
 				if err != nil {
 					// Request failed to be sent
 					sendResponse(nil, err)
@@ -1070,7 +1067,15 @@ func (p *asyncProducer) newBrokerProducer(broker *Broker) *brokerProducer {
 			select {
 			case res, ok := <-pending:
 				if !ok {
-					continue
+					// pending is closed and never blocks again, so select could keep
+					// racing this case against responses<- instead of progressing.
+					// Once closed, just drain buf directly in order.
+					for buf.Length() > 0 {
+						responses <- buf.Peek()
+						buf.Remove()
+					}
+					close(responses)
+					return
 				}
 				buf.Add(res)
 				continue
@@ -1118,9 +1123,16 @@ func (bp *brokerProducer) run() {
 	var output chan<- *produceSet
 	Logger.Printf("producer/broker/%d starting up\n", bp.broker.ID())
 
+	// shutdown waits for every buffered message before it closes bp.input, so
+	// once the producer is closing, flush without waiting for the Flush
+	// thresholds or Frequency (otherwise Close can block forever)
+	done := bp.parent.done
+	flushAll := false
+
 	for {
-		if bp.flushingBatch == nil && (bp.timerFired || bp.accumulatingBatch.readyToFlush()) {
-			bp.tryBuildFlushingBatch()
+		var unmuteSignal <-chan struct{}
+		if bp.flushingBatch == nil && (bp.timerFired || flushAll || bp.accumulatingBatch.readyToFlush()) {
+			unmuteSignal = bp.tryBuildFlushingBatch()
 		}
 
 		var timerChan <-chan time.Time
@@ -1180,20 +1192,12 @@ func (bp *brokerProducer) run() {
 
 			if bp.accumulatingBatch.wouldOverflow(msg) {
 				Logger.Printf("producer/broker/%d maximum request accumulated, waiting for space\n", bp.broker.ID())
-				if err := bp.waitForSpace(msg, false); err != nil {
+				if err := bp.waitForSpace(msg); err != nil {
 					bp.parent.retryMessage(msg, err)
 					continue
 				}
 			}
 
-			if bp.parent.txnmgr.producerID != noProducerID && bp.accumulatingBatch.producerEpoch != msg.producerEpoch {
-				// The epoch was reset, need to roll the buffer over
-				Logger.Printf("producer/broker/%d detected epoch rollover, waiting for new buffer\n", bp.broker.ID())
-				if err := bp.waitForSpace(msg, true); err != nil {
-					bp.parent.retryMessage(msg, err)
-					continue
-				}
-			}
 			if err := bp.accumulatingBatch.add(msg); err != nil {
 				bp.parent.returnError(msg, err)
 				continue
@@ -1204,8 +1208,12 @@ func (bp *brokerProducer) run() {
 			}
 		case <-timerChan:
 			bp.timerFired = true
+		case <-done:
+			flushAll = true
+			done = nil
 		case output <- bp.flushingBatch:
 			bp.flushingBatch = nil
+		case <-unmuteSignal:
 		case response, ok := <-bp.responses:
 			if ok {
 				bp.handleResponse(response)
@@ -1214,27 +1222,58 @@ func (bp *brokerProducer) run() {
 	}
 }
 
-func (bp *brokerProducer) tryBuildFlushingBatch() bool {
+// tryBuildFlushingBatch tries to promote the accumulating batch (or whichever
+// of its partitions aren't muted) into the flushing batch. If nothing could be
+// taken because every partition is muted, it returns a channel that the next
+// unmute will close so the caller knows when to try again.
+func (bp *brokerProducer) tryBuildFlushingBatch() <-chan struct{} {
 	if bp.flushingBatch != nil || bp.accumulatingBatch.empty() {
-		return false
+		return nil
 	}
+
+	// taken before the mute attempts so a racing unmute can't be missed
+	unmuteSignal := bp.parent.muter.nextUnmuteSignal()
 	if bp.parent.muter.tryMute(bp.accumulatingBatch) {
 		bp.flushingBatch = bp.accumulatingBatch
+		bp.sequenceFlushingBatch()
 		bp.rollOver()
-		return true
+		return nil
 	}
 
 	partial := bp.accumulatingBatch.takePartitions(func(topic string, partition int32) bool {
 		return bp.parent.muter.tryMutePartition(topic, partition)
 	})
 	if partial == nil {
-		return false
+		// the mute can be owned by another brokerProducer, so only the shared
+		// unmute signal is guaranteed to wake this one (#3689)
+		return unmuteSignal
 	}
 	bp.flushingBatch = partial
+	bp.sequenceFlushingBatch()
 	if bp.accumulatingBatch.empty() {
 		bp.rollOver()
 	}
-	return true
+	return nil
+}
+
+// sequenceFlushingBatch numbers the records of an idempotent producer's
+// flushing batch. Numbering at flush, with one batch in flight per partition,
+// keeps sequence numbers in the order batches are sent. A batch that waited
+// through an epoch bump then starts the new epoch at 0; a number taken before
+// the bump would leave a gap after a failed batch, and the broker would
+// reject it as out of order.
+func (bp *brokerProducer) sequenceFlushingBatch() {
+	if !bp.parent.conf.Producer.Idempotent {
+		return
+	}
+	bp.flushingBatch.eachPartition(func(topic string, partition int32, pSet *partitionSet) {
+		producerID, epoch, first := bp.parent.txnmgr.getAndAddSequenceNumbers(topic, partition, int32(len(pSet.msgs)))
+		batch := pSet.recordsToSend.RecordBatch
+		batch.ProducerID, batch.ProducerEpoch, batch.FirstSequence = producerID, epoch, first
+		for i, msg := range pSet.msgs {
+			msg.sequenceNumber, msg.producerEpoch, msg.hasSequence = first+int32(i), epoch, true
+		}
+	})
 }
 
 func (bp *brokerProducer) shutdown() {
@@ -1249,15 +1288,13 @@ func (bp *brokerProducer) shutdown() {
 	}
 	// then flush the current buffer
 	for !bp.accumulatingBatch.empty() || bp.flushingBatch != nil {
+		var unmuteSignal <-chan struct{}
 		if bp.flushingBatch == nil {
-			bp.tryBuildFlushingBatch()
+			unmuteSignal = bp.tryBuildFlushingBatch()
 		}
-		var unmuteCh <-chan struct{}
 		var outputCh chan<- *produceSet
 		if bp.flushingBatch != nil {
 			outputCh = bp.output
-		} else if ch, blocked := bp.parent.muter.awaitUnmuteChan(bp.accumulatingBatch); blocked {
-			unmuteCh = ch
 		}
 		select {
 		case response, ok := <-bp.responses:
@@ -1266,7 +1303,7 @@ func (bp *brokerProducer) shutdown() {
 			}
 		case outputCh <- bp.flushingBatch:
 			bp.flushingBatch = nil
-		case <-unmuteCh:
+		case <-unmuteSignal:
 		}
 	}
 	close(bp.output)
@@ -1287,13 +1324,13 @@ func (bp *brokerProducer) needsRetry(msg *ProducerMessage) error {
 }
 
 // waitForSpace makes space in the accumulating batch by flushing. It loops until the message fits.
-func (bp *brokerProducer) waitForSpace(msg *ProducerMessage, forceRollover bool) error {
-	if bp.accumulatingBatch.empty() && !forceRollover {
+func (bp *brokerProducer) waitForSpace(msg *ProducerMessage) error {
+	if bp.accumulatingBatch.empty() {
 		return nil
 	}
 
 	for {
-		if !bp.accumulatingBatch.wouldOverflow(msg) && !forceRollover {
+		if !bp.accumulatingBatch.wouldOverflow(msg) {
 			return nil
 		}
 
@@ -1312,24 +1349,17 @@ func (bp *brokerProducer) waitForSpace(msg *ProducerMessage, forceRollover bool)
 		}
 
 		if bp.accumulatingBatch.empty() {
-			if forceRollover {
-				bp.rollOver()
-			}
 			return nil
 		}
 
-		if bp.tryBuildFlushingBatch() {
-			continue
-		}
-
-		if unmuteCh, blocked := bp.parent.muter.awaitUnmuteChan(bp.accumulatingBatch); blocked {
+		if unmuteSignal := bp.tryBuildFlushingBatch(); unmuteSignal != nil {
 			select {
 			case response := <-bp.responses:
 				bp.handleResponse(response)
 				if reason := bp.needsRetry(msg); reason != nil {
 					return reason
 				}
-			case <-unmuteCh:
+			case <-unmuteSignal:
 			}
 		}
 	}
@@ -1356,10 +1386,31 @@ func (bp *brokerProducer) handleResponse(response *brokerProducerResponse) {
 	}
 }
 
+// staleMetadata reports whether a produce error means the cached metadata is
+// out of date. These are the errors the Java producer treats as an
+// InvalidMetadataException, the only ones after which it asks for a metadata
+// update.
+func staleMetadata(err KError) bool {
+	switch err {
+	case ErrUnknownTopicOrPartition, ErrLeaderNotAvailable, ErrNotLeaderForPartition, ErrKafkaStorageError:
+		return true
+	default:
+		return false
+	}
+}
+
 func (bp *brokerProducer) handleSuccess(sent *produceSet, response *ProduceResponse) {
+	// On a retriable error, send the batch to retryBatch and keep its
+	// partition muted if the producer is idempotent, or if retryBatch already
+	// resent this batch. In the second case the partitionProducer may have
+	// moved newer messages to another brokerProducer, and unmuting would let
+	// them be sent first.
+	retryAsBatch := bp.parent.conf.Producer.Idempotent || sent.resent
+
 	// we iterate through the blocks in the request set, not the response, so that we notice
 	// if the response is missing a block completely
-	var retryTopics []string
+	var hasRetries bool
+	var refreshTopics []string
 	keepMuted := make(map[string]map[int32]struct{})
 	sent.eachPartition(func(topic string, partition int32, pSet *partitionSet) {
 		if response == nil {
@@ -1393,11 +1444,14 @@ func (bp *brokerProducer) handleSuccess(sent *produceSet, response *ProduceRespo
 		case ErrInvalidMessage, ErrUnknownTopicOrPartition, ErrLeaderNotAvailable, ErrNotLeaderForPartition,
 			ErrRequestTimedOut, ErrNotEnoughReplicas, ErrNotEnoughReplicasAfterAppend, ErrKafkaStorageError:
 			if bp.parent.conf.Producer.Retry.Max <= 0 {
-				bp.parent.abandonBrokerConnection(bp.broker)
+				bp.parent.abandonBrokerConnection(bp)
 				bp.parent.returnErrors(pSet.msgs, block.Err)
 			} else {
-				retryTopics = append(retryTopics, topic)
-				if bp.parent.conf.Producer.Idempotent {
+				hasRetries = true
+				if staleMetadata(block.Err) {
+					refreshTopics = append(refreshTopics, topic)
+				}
+				if retryAsBatch {
 					if keepMuted[topic] == nil {
 						keepMuted[topic] = make(map[int32]struct{})
 					}
@@ -1407,15 +1461,19 @@ func (bp *brokerProducer) handleSuccess(sent *produceSet, response *ProduceRespo
 		// Other non-retriable errors
 		default:
 			if bp.parent.conf.Producer.Retry.Max <= 0 {
-				bp.parent.abandonBrokerConnection(bp.broker)
+				bp.parent.abandonBrokerConnection(bp)
 			}
 			bp.parent.returnErrors(pSet.msgs, block.Err)
 		}
 	})
 
-	if len(retryTopics) > 0 {
-		if bp.parent.conf.Producer.Idempotent {
-			err := bp.parent.client.RefreshMetadata(retryTopics...)
+	if hasRetries {
+		// Like the Java producer, refresh first only when an error says the
+		// cached metadata is stale. The other retriable errors come from the
+		// current leader, and a synchronous refresh would hold the retry until
+		// an unresponsive broker hits Net.ReadTimeout.
+		if retryAsBatch && len(refreshTopics) > 0 {
+			err := bp.parent.client.RefreshMetadata(refreshTopics...)
 			if err != nil {
 				Logger.Printf("Failed refreshing metadata because of %v\n", err)
 			}
@@ -1433,17 +1491,24 @@ func (bp *brokerProducer) handleSuccess(sent *produceSet, response *ProduceRespo
 				ErrRequestTimedOut, ErrNotEnoughReplicas, ErrNotEnoughReplicasAfterAppend, ErrKafkaStorageError:
 				Logger.Printf("producer/broker/%d state change to [retrying] on %s/%d because %v\n",
 					bp.broker.ID(), topic, partition, block.Err)
-				if bp.currentRetries[topic] == nil {
-					bp.currentRetries[topic] = make(map[int32]error)
+				dropped := bp.accumulatingBatch.dropPartition(topic, partition)
+				// only messages sent back through the partitionProducer are
+				// followed by the fin that clears this; left set after
+				// retryBatch resends the batch, the next message is sent back
+				// too and uses up a retry
+				if !retryAsBatch || len(dropped) > 0 {
+					if bp.currentRetries[topic] == nil {
+						bp.currentRetries[topic] = make(map[int32]error)
+					}
+					bp.currentRetries[topic][partition] = block.Err
 				}
-				bp.currentRetries[topic][partition] = block.Err
-				if bp.parent.conf.Producer.Idempotent {
+				if retryAsBatch {
 					go bp.parent.retryBatch(topic, partition, pSet, block.Err, true)
 				} else {
 					bp.parent.retryMessages(pSet.msgs, block.Err)
 				}
 				// dropping the following messages has the side effect of incrementing their retry count
-				bp.parent.retryMessages(bp.accumulatingBatch.dropPartition(topic, partition), block.Err)
+				bp.parent.retryMessages(dropped, block.Err)
 			}
 		})
 	}
@@ -1461,6 +1526,7 @@ func (bp *brokerProducer) handleSuccess(sent *produceSet, response *ProduceRespo
 func (p *asyncProducer) retryBatch(topic string, partition int32, pSet *partitionSet, retryErr error, alreadyMuted bool) {
 	Logger.Printf("Retrying batch for %v-%d because of %v\n", topic, partition, retryErr)
 	produceSet := newProduceSet(p)
+	produceSet.resent = true
 	produceSet.msgs[topic] = make(map[int32]*partitionSet)
 	produceSet.msgs[topic][partition] = pSet
 	produceSet.bufferBytes += pSet.bufferBytes
@@ -1483,13 +1549,12 @@ func (p *asyncProducer) retryBatch(topic string, partition int32, pSet *partitio
 		p.backoff(pSet.msgs[0].retries)
 	}
 
-	// it's expected that a metadata refresh has been requested prior to calling retryBatch
+	// callers refresh the metadata first whenever it may be stale; otherwise the
+	// cached leader is the broker that answered
 	leader, leaderErr := p.client.Leader(topic, partition)
 	if leaderErr != nil {
 		Logger.Printf("Failed retrying batch for %v-%d because of %v while looking up for new leader\n", topic, partition, leaderErr)
-		for _, msg := range pSet.msgs {
-			p.returnError(msg, retryErr)
-		}
+		p.returnErrors(pSet.msgs, retryErr)
 		if alreadyMuted {
 			p.muter.unmute(produceSet)
 		}
@@ -1497,27 +1562,32 @@ func (p *asyncProducer) retryBatch(topic string, partition int32, pSet *partitio
 	}
 	if !alreadyMuted {
 		if !p.muter.waitUntilMuted(produceSet) {
-			for _, msg := range pSet.msgs {
-				p.returnError(msg, retryErr)
-			}
+			p.returnErrors(pSet.msgs, retryErr)
 			return
 		}
 	}
 	bp := p.getBrokerProducer(leader)
-	bp.output <- produceSet
-	p.unrefBrokerProducer(leader, bp)
+	defer p.unrefBrokerProducer(leader, bp)
+	select {
+	case bp.output <- produceSet:
+	case <-p.done:
+		p.returnErrors(pSet.msgs, ErrShuttingDown)
+		p.muter.unmute(produceSet)
+	}
 }
 
 func (bp *brokerProducer) handleError(sent *produceSet, err error) {
 	var target PacketEncodingError
-	if errors.As(err, &target) {
+	// Neither error means the connection is bad, and a retry would fail the
+	// same way, so fail the batch.
+	if errors.As(err, &target) || errors.Is(err, ErrTransactionNotReady) {
 		sent.eachPartition(func(topic string, partition int32, pSet *partitionSet) {
 			bp.parent.returnErrors(pSet.msgs, err)
 		})
 		bp.parent.muter.unmute(sent)
 	} else {
 		Logger.Printf("producer/broker/%d state change to [closing] because %s\n", bp.broker.ID(), err)
-		bp.parent.abandonBrokerConnection(bp.broker)
+		bp.parent.abandonBrokerConnection(bp)
 		_ = bp.broker.Close()
 		bp.closing = err
 		var retryTopics []string
@@ -1529,7 +1599,7 @@ func (bp *brokerProducer) handleError(sent *produceSet, err error) {
 			retryTopicSeen[topic] = struct{}{}
 			retryTopics = append(retryTopics, topic)
 		})
-		if bp.parent.conf.Producer.Idempotent && len(retryTopics) > 0 {
+		if len(retryTopics) > 0 {
 			refreshErr := bp.parent.client.RefreshMetadata(retryTopics...)
 			if refreshErr != nil {
 				Logger.Printf("Failed refreshing metadata because of %v\n", refreshErr)
@@ -1542,20 +1612,24 @@ func (bp *brokerProducer) handleError(sent *produceSet, err error) {
 				bp.currentRetries[topic] = make(map[int32]error)
 			}
 			bp.currentRetries[topic][partition] = err
-			if bp.parent.conf.Producer.Idempotent {
-				if keepMuted[topic] == nil {
-					keepMuted[topic] = make(map[int32]struct{})
-				}
-				keepMuted[topic][partition] = struct{}{}
-				go bp.parent.retryBatch(topic, partition, pSet, err, true)
-			} else {
-				bp.parent.retryMessages(pSet.msgs, err)
+			// retry directly so the batch stays muted; retryMessages would release
+			// the mute and let a later same-partition batch flush ahead of it
+			if keepMuted[topic] == nil {
+				keepMuted[topic] = make(map[int32]struct{})
 			}
+			keepMuted[topic][partition] = struct{}{}
+			go bp.parent.retryBatch(topic, partition, pSet, err, true)
 		})
 		bp.accumulatingBatch.eachPartition(func(topic string, partition int32, pSet *partitionSet) {
 			bp.parent.retryMessages(pSet.msgs, err)
 		})
 		bp.rollOver()
+		// the messages behind the flushing batch have gone back through the
+		// partitionProducer, so keep it muted on a retriable error like a
+		// resent batch (otherwise it is retried behind them)
+		if bp.flushingBatch != nil {
+			bp.flushingBatch.resent = true
+		}
 
 		unmuteSet := sent.copyFunc(func(topic string, partition int32) bool {
 			if partitions := keepMuted[topic]; partitions != nil {
@@ -1566,6 +1640,15 @@ func (bp *brokerProducer) handleError(sent *produceSet, err error) {
 		})
 		bp.parent.muter.unmute(unmuteSet)
 	}
+}
+
+// Message in the retry buffer, paired with the size it contributed to currentByteSize.
+// The size is measured on insert: measuring it again on removal would read a message we have already sent to p.input,
+// which the dispatcher goroutine owns and could modifiy by then:
+// Potential data race through custom headerInterceptor.
+type retryBufEntry struct {
+	msg  *ProducerMessage
+	size int64
 }
 
 // singleton
@@ -1589,7 +1672,7 @@ func (p *asyncProducer) retryHandler() {
 
 	var currentByteSize int64
 	var msg *ProducerMessage
-	var buf queue.Queue[*ProducerMessage]
+	var buf queue.Queue[retryBufEntry]
 
 	for {
 		if buf.Length() == 0 {
@@ -1597,9 +1680,8 @@ func (p *asyncProducer) retryHandler() {
 		} else {
 			select {
 			case msg = <-p.retries:
-			case p.input <- buf.Peek():
-				msgToRemove := buf.Remove()
-				currentByteSize -= int64(msgToRemove.ByteSize(version))
+			case p.input <- buf.Peek().msg:
+				currentByteSize -= buf.Remove().size
 				continue
 			}
 		}
@@ -1608,22 +1690,21 @@ func (p *asyncProducer) retryHandler() {
 			return
 		}
 
-		buf.Add(msg)
-		currentByteSize += int64(msg.ByteSize(version))
+		size := int64(msg.ByteSize(version))
+		buf.Add(retryBufEntry{msg: msg, size: size})
+		currentByteSize += size
 
 		if (maxBufferLength <= 0 || buf.Length() < maxBufferLength) && (maxBufferBytes <= 0 || currentByteSize < maxBufferBytes) {
 			continue
 		}
 
-		msgToHandle := buf.Peek()
+		msgToHandle := buf.Peek().msg
 		if msgToHandle.flags == 0 {
 			select {
 			case p.input <- msgToHandle:
-				buf.Remove()
-				currentByteSize -= int64(msgToHandle.ByteSize(version))
+				currentByteSize -= buf.Remove().size
 			default:
-				buf.Remove()
-				currentByteSize -= int64(msgToHandle.ByteSize(version))
+				currentByteSize -= buf.Remove().size
 				p.returnError(msgToHandle, ErrProducerRetryBufferOverflow)
 			}
 		}
@@ -1634,6 +1715,9 @@ func (p *asyncProducer) retryHandler() {
 
 func (p *asyncProducer) shutdown() {
 	Logger.Println("Producer shutting down.")
+	if p.done != nil && p.closed.CompareAndSwap(false, true) {
+		close(p.done)
+	}
 	p.inFlight.Add(1)
 	p.input <- &ProducerMessage{flags: shutdown}
 
@@ -1674,39 +1758,50 @@ func (p *asyncProducer) maybeTransitionToErrorState(err error) error {
 	if errors.Is(err, ErrClusterAuthorizationFailed) ||
 		errors.Is(err, ErrProducerFenced) ||
 		errors.Is(err, ErrUnsupportedVersion) ||
-		errors.Is(err, ErrTransactionalIDAuthorizationFailed) {
+		errors.Is(err, ErrTransactionalIDAuthorizationFailed) ||
+		errors.Is(err, ErrInvalidProducerIDMapping) {
 		return p.txnmgr.transitionTo(ProducerTxnFlagInError|ProducerTxnFlagFatalError, err)
 	}
-	if p.txnmgr.coordinatorSupportsBumpingEpoch && p.txnmgr.currentTxnStatus()&ProducerTxnFlagEndTransaction == 0 {
-		p.txnmgr.epochBumpRequired = true
+	if p.txnmgr.currentTxnStatus()&ProducerTxnFlagAbortingTransaction != 0 {
+		// The transaction is already being aborted. Moving it to an error state
+		// would make the abort fail.
+		return nil
+	}
+	if p.txnmgr.coordinatorSupportsBumpingEpoch {
+		p.txnmgr.epochBumpRequired.Store(true)
 	}
 	return p.txnmgr.transitionTo(ProducerTxnFlagInError|ProducerTxnFlagAbortableError, err)
 }
 
 func (p *asyncProducer) returnError(msg *ProducerMessage, err error) {
+	p.returnErrors([]*ProducerMessage{msg}, err)
+}
+
+// returnErrors fails a batch of messages. The transaction state and the
+// epoch are updated once for the whole batch.
+func (p *asyncProducer) returnErrors(batch []*ProducerMessage, err error) {
+	if len(batch) == 0 {
+		return
+	}
 	if p.IsTransactional() {
 		_ = p.maybeTransitionToErrorState(err)
 	}
 	// We need to reset the producer ID epoch if we set a sequence number on it, because the broker
 	// will never see a message with this number, so we can never continue the sequence.
-	if !p.IsTransactional() && msg.hasSequence {
-		Logger.Printf("producer/txnmanager rolling over epoch due to publish failure on %s/%d", msg.Topic, msg.Partition)
+	if !p.IsTransactional() && slices.ContainsFunc(batch, func(msg *ProducerMessage) bool { return msg.hasSequence }) {
+		Logger.Printf("producer/txnmanager rolling over epoch due to publish failure on %s/%d", batch[0].Topic, batch[0].Partition)
 		p.bumpIdempotentProducerEpoch()
 	}
 
-	msg.clear()
-	pErr := &ProducerError{Msg: msg, Err: err}
-	if p.conf.Producer.Return.Errors {
-		p.errors <- pErr
-	} else {
-		Logger.Println(pErr)
-	}
-	p.inFlight.Done()
-}
-
-func (p *asyncProducer) returnErrors(batch []*ProducerMessage, err error) {
 	for _, msg := range batch {
-		p.returnError(msg, err)
+		msg.clear()
+		pErr := &ProducerError{Msg: msg, Err: err}
+		if p.conf.Producer.Return.Errors {
+			p.errors <- pErr
+		} else {
+			Logger.Println(pErr)
+		}
+		p.inFlight.Done()
 	}
 }
 
@@ -1767,14 +1862,17 @@ func (p *asyncProducer) unrefBrokerProducer(broker *Broker, bp *brokerProducer) 
 	}
 }
 
-func (p *asyncProducer) abandonBrokerConnection(broker *Broker) {
+func (p *asyncProducer) abandonBrokerConnection(bp *brokerProducer) {
 	p.brokerLock.Lock()
 	defer p.brokerLock.Unlock()
 
-	bc, ok := p.brokers[broker]
-	if ok && bc.abandoned != nil {
-		close(bc.abandoned)
+	// a brokerProducer still draining responses after being replaced must not
+	// abandon its replacement
+	if p.brokers[bp.broker] != bp {
+		return
 	}
-
-	delete(p.brokers, broker)
+	if bp.abandoned != nil {
+		close(bp.abandoned)
+	}
+	delete(p.brokers, bp.broker)
 }
