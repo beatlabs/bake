@@ -45,7 +45,7 @@ RUN case "${TARGETARCH}" in \
 
 # Download and install golangci-lint into go bin path
 ARG GOLANGCILINT_VERSION=2.16.0
-RUN wget -qc https://raw.githubusercontent.com/golangci/golangci-lint/master/install.sh -O - | /bin/sh -s -- -b "$(go env GOPATH)/bin" v${GOLANGCILINT_VERSION}
+RUN wget -qc https://raw.githubusercontent.com/golangci/golangci-lint/HEAD/install.sh -O - | /bin/sh -s -- -b "$(go env GOPATH)/bin" v${GOLANGCILINT_VERSION}
 
 # Restore permissions as per https://hub.docker.com/_/golang
 RUN chmod 777 -R /go
