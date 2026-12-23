@@ -19,37 +19,37 @@ func TestReplacement_SubstrRule(t *testing.T) {
 	}{
 		"url": {
 			envName: "TEST_HTTP_URL",
-			input:   "http://000-mockserver:1080",
+			input:   testMockserverURL,
 			source:  "000-mockserver:1080",
-			target:  "localhost:64952",
+			target:  testLocalhostMongo,
 			output:  "http://localhost:64952",
 		},
 		"address": {
 			envName: "TEST_KAFKA_BROKER",
-			input:   "000-kafka:9092",
-			source:  "000-kafka:9092",
-			target:  "localhost:64952",
-			output:  "localhost:64952",
+			input:   testKafkaAddr,
+			source:  testKafkaAddr,
+			target:  testLocalhostMongo,
+			output:  testLocalhostMongo,
 		},
 		"other address": {
 			envName: "TEST_MONGO",
-			input:   "000-kafka:9092",
-			source:  "000-mongo:27017",
-			target:  "localhost:64952",
-			output:  "000-kafka:9092",
+			input:   testKafkaAddr,
+			source:  testMongoAddr,
+			target:  testLocalhostMongo,
+			output:  testKafkaAddr,
 		},
 		"other new": {
 			envName: "TEST_VALUE",
 			input:   "the_queue_name",
-			source:  "000-mongo:27017",
-			target:  "localhost:64952",
+			source:  testMongoAddr,
+			target:  testLocalhostMongo,
 			output:  "the_queue_name",
 		},
 		"empty": {
 			envName: "TEST_EMPTY",
 			input:   "",
-			source:  "000-mongo:27017",
-			target:  "localhost:64952",
+			source:  testMongoAddr,
+			target:  testLocalhostMongo,
 			output:  "",
 		},
 	}
@@ -82,59 +82,59 @@ func TestReplacement_MongoUriRule(t *testing.T) {
 	}{
 		"simple string": {
 			envName: "TEST_DATA",
-			input:   "000-mongo:27017",
-			source:  "000-mongo:27017",
-			target:  "localhost:64952",
-			output:  "localhost:64952",
+			input:   testMongoAddr,
+			source:  testMongoAddr,
+			target:  testLocalhostMongo,
+			output:  testLocalhostMongo,
 		},
 		"simple mongo uri": { //nolint:gosec // test data
 			envName: "TEST_URI",
 			input:   "mongodb://root:password@000-mongo:27017", //nolint:gosec // test data
-			source:  "000-mongo:27017",
-			target:  "localhost:64952",
-			output:  "mongodb://root:password@localhost:64952/?connect=direct", //nolint:gosec // test data
+			source:  testMongoAddr,
+			target:  testLocalhostMongo,
+			output:  testMongoDirectURI,
 		},
 		"simple mongo uri with ending /": { //nolint:gosec // test data
 			envName: "TEST_URI",
 			input:   "mongodb://root:password@000-mongo:27017/", //nolint:gosec // test data
-			source:  "000-mongo:27017",
-			target:  "localhost:64952",
-			output:  "mongodb://root:password@localhost:64952/?connect=direct", //nolint:gosec // test data
+			source:  testMongoAddr,
+			target:  testLocalhostMongo,
+			output:  testMongoDirectURI,
 		},
 		"mongo uri with query params": { //nolint:gosec // test data
-			envName: "TEST_MONGO_URI",
+			envName: testMongoURIEnvName,
 			input:   "mongodb://root:password@000-mongo:27017?retryWrites=true&w=majority", //nolint:gosec // test data
-			source:  "000-mongo:27017",
-			target:  "localhost:64952",
+			source:  testMongoAddr,
+			target:  testLocalhostMongo,
 			output:  "mongodb://root:password@localhost:64952/?connect=direct&retryWrites=true&w=majority", //nolint:gosec // test data
 		},
 		"mongo uri with connect param": { //nolint:gosec // test data
-			envName: "TEST_MONGO_URI",
+			envName: testMongoURIEnvName,
 			input:   "mongodb://root:password@000-mongo:27017?connect=direct", //nolint:gosec // test data
-			source:  "000-mongo:27017",
-			target:  "localhost:64952",
-			output:  "mongodb://root:password@localhost:64952/?connect=direct", //nolint:gosec // test data
+			source:  testMongoAddr,
+			target:  testLocalhostMongo,
+			output:  testMongoDirectURI,
 		},
 		"mongo uri with query params with ending /": { //nolint:gosec // test data
-			envName: "TEST_MONGO_URI",
+			envName: testMongoURIEnvName,
 			input:   "mongodb://root:password@000-mongo:27017/?retryWrites=true&w=majority", //nolint:gosec // test data
-			source:  "000-mongo:27017",
-			target:  "localhost:64952",
+			source:  testMongoAddr,
+			target:  testLocalhostMongo,
 			output:  "mongodb://root:password@localhost:64952/?connect=direct&retryWrites=true&w=majority", //nolint:gosec // test data
 		},
 		"other url": {
 			envName: "TEST_HTTP_URL",
-			input:   "http://000-mockserver:1080",
-			source:  "000-mongo:27017",
-			target:  "localhost:64952",
-			output:  "http://000-mockserver:1080",
+			input:   testMockserverURL,
+			source:  testMongoAddr,
+			target:  testLocalhostMongo,
+			output:  testMockserverURL,
 		},
 		"other address": {
 			envName: "TEST_KAFKA_BROKER",
-			input:   "000-kafka:9092",
-			source:  "000-mongo:27017",
-			target:  "localhost:64952",
-			output:  "000-kafka:9092",
+			input:   testKafkaAddr,
+			source:  testMongoAddr,
+			target:  testLocalhostMongo,
+			output:  testKafkaAddr,
 		},
 	}
 
@@ -167,10 +167,10 @@ func TestNewReplacementList(t *testing.T) {
 		"ok": {
 			sessionFile: "./testdata/ok.json",
 			expList: ReplacementRuleList{
-				&SubstrReplacementRule{old: "000-kafka:9092", change: "localhost:64949"},
+				&SubstrReplacementRule{old: testKafkaAddr, change: "localhost:64949"},
 				&SubstrReplacementRule{old: "000-localstack:4566", change: "localhost:64950"},
 				&SubstrReplacementRule{old: "000-mockserver:1080", change: "localhost:64953"},
-				&mongoURIReplacementRule{SubstrReplacementRule{old: "000-mongo:27017", change: "localhost:64952"}},
+				&mongoURIReplacementRule{SubstrReplacementRule{old: testMongoAddr, change: testLocalhostMongo}},
 				&FullReplacementRule{envName: "PATRON_HTTP_DEFAULT_PORT", new: "65071"},
 				&SubstrReplacementRule{old: "000-zookeeper:2181", change: "localhost:64951"},
 			},

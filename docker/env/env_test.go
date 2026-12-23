@@ -13,8 +13,14 @@ import (
 )
 
 const (
-	testSessionID   = "000"
-	testServiceName = "test-service"
+	testSessionID       = "000"
+	testServiceName     = "test-service"
+	testMockserverURL   = "http://000-mockserver:1080"
+	testLocalhostMongo  = "localhost:64952"
+	testKafkaAddr       = "000-kafka:9092"
+	testMongoAddr       = "000-mongo:27017"
+	testMongoDirectURI  = "mongodb://root:password@localhost:64952/?connect=direct" //nolint:gosec // test data
+	testMongoURIEnvName = "TEST_MONGO_URI"
 )
 
 func TestGetServiceEnvs(t *testing.T) {
@@ -48,7 +54,7 @@ func TestGetServiceEnvs(t *testing.T) {
 	assert.Equal(t, map[string]string{ //nolint:gosec // test data with fake credentials
 		"PATRON_HTTP_DEFAULT_PORT":   "65071",
 		"TEST_SERVICE":               "test_service",
-		"TEST_SERVICE_MONGO_URI":     "mongodb://root:password@localhost:64952/?connect=direct", //nolint:gosec // test data
+		"TEST_SERVICE_MONGO_URI":     testMongoDirectURI,
 		"TEST_SERVICE_SQS_ENDPOINT":  "http://localhost:64950",
 		"TEST_SERVICE_SQS_QUEUE":     "the_queue",
 		"TEST_SERVICE_KAFKA_BROKERS": "localhost:64949",
