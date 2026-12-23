@@ -2,11 +2,8 @@ package redis
 
 import (
 	"context"
-	"strconv"
-	"strings"
+	"errors"
 	"time"
-
-	"github.com/redis/go-redis/v9/internal/otel"
 )
 
 // XTrimLimitDisabled is a sentinel value for the LIMIT argument of stream
@@ -92,7 +89,7 @@ type StreamCmdable interface {
 //   - IdempotentID: A unique identifier for the message (used with IDMP)
 //   - IdempotentAuto: If true, Redis will auto-generate an idempotent ID based on message content (IDMPAUTO)
 //
-// ProducerID and IdempotentID are mutually exclusive with IdempotentAuto.
+// IdempotentID is mutually exclusive with IdempotentAuto.
 // When using idempotent production, ID must be "*" or empty.
 type XAddArgs struct {
 	Stream     string
@@ -226,15 +223,31 @@ func (c cmdable) XRevRangeN(ctx context.Context, stream, start, stop string, cou
 	return cmd
 }
 
+// XReadArgs holds the arguments for XRead.
+//
+// Streams lists the stream keys. Set ID to read every stream from the same
+// ID, or IDs to read each stream from its own ID, in the same order as
+// Streams. If IDs is set and its length differs from Streams, XRead returns
+// an error without sending the command. With ID and IDs both empty, Streams
+// holds the keys followed by one ID per stream, e.g. stream1 stream2 id1 id2.
 type XReadArgs struct {
-	Streams []string // list of streams and ids, e.g. stream1 stream2 id1 id2
-	Count   int64
-	Block   time.Duration
-	ID      string
+	Streams  []string // stream keys, optionally followed by one ID per stream
+	Count    int64
+	MaxCount int64 // cumulative cap on total entries across all streams (Redis >= 8.10)
+	MaxSize  int64 // soft cumulative cap on total reply size in bytes across all streams (Redis >= 8.10)
+	Block    time.Duration
+	ID       string   // ID for every stream; ignored when IDs is set
+	IDs      []string // one ID per stream, in Streams order; takes precedence over ID
 }
 
 func (c cmdable) XRead(ctx context.Context, a *XReadArgs) *XStreamSliceCmd {
-	args := make([]interface{}, 0, 2*len(a.Streams)+6)
+	if len(a.IDs) > 0 && len(a.IDs) != len(a.Streams) {
+		cmd := NewXStreamSliceCmd(ctx)
+		cmd.SetErr(errors.New("redis: XRead IDs length must match Streams length"))
+		return cmd
+	}
+
+	args := make([]interface{}, 0, 2*len(a.Streams)+10)
 	args = append(args, "xread")
 
 	keyPos := int8(1)
@@ -243,9 +256,17 @@ func (c cmdable) XRead(ctx context.Context, a *XReadArgs) *XStreamSliceCmd {
 		args = append(args, a.Count)
 		keyPos += 2
 	}
+	if a.MaxCount > 0 {
+		args = append(args, "maxcount", a.MaxCount)
+		keyPos += 2
+	}
+	if a.MaxSize > 0 {
+		args = append(args, "maxsize", a.MaxSize)
+		keyPos += 2
+	}
 	if a.Block >= 0 {
 		args = append(args, "block")
-		args = append(args, int64(a.Block/time.Millisecond))
+		args = append(args, formatMs(ctx, a.Block))
 		keyPos += 2
 	}
 	args = append(args, "streams")
@@ -253,7 +274,12 @@ func (c cmdable) XRead(ctx context.Context, a *XReadArgs) *XStreamSliceCmd {
 	for _, s := range a.Streams {
 		args = append(args, s)
 	}
-	if a.ID != "" {
+	switch {
+	case len(a.IDs) > 0:
+		for _, id := range a.IDs {
+			args = append(args, id)
+		}
+	case a.ID != "":
 		for range a.Streams {
 			args = append(args, a.ID)
 		}
@@ -322,13 +348,15 @@ type XReadGroupArgs struct {
 	Consumer string
 	Streams  []string // list of streams and ids, e.g. stream1 stream2 id1 id2
 	Count    int64
+	MaxCount int64 // cumulative cap on total entries across all streams (Redis >= 8.10)
+	MaxSize  int64 // soft cumulative cap on total reply size in bytes across all streams (Redis >= 8.10)
 	Block    time.Duration
 	NoAck    bool
 	Claim    time.Duration // Claim idle pending entries older than this duration
 }
 
 func (c cmdable) XReadGroup(ctx context.Context, a *XReadGroupArgs) *XStreamSliceCmd {
-	args := make([]interface{}, 0, 10+len(a.Streams))
+	args := make([]interface{}, 0, 14+len(a.Streams))
 	args = append(args, "xreadgroup", "group", a.Group, a.Consumer)
 
 	keyPos := int8(4)
@@ -336,8 +364,16 @@ func (c cmdable) XReadGroup(ctx context.Context, a *XReadGroupArgs) *XStreamSlic
 		args = append(args, "count", a.Count)
 		keyPos += 2
 	}
+	if a.MaxCount > 0 {
+		args = append(args, "maxcount", a.MaxCount)
+		keyPos += 2
+	}
+	if a.MaxSize > 0 {
+		args = append(args, "maxsize", a.MaxSize)
+		keyPos += 2
+	}
 	if a.Block >= 0 {
-		args = append(args, "block", int64(a.Block/time.Millisecond))
+		args = append(args, "block", formatMs(ctx, a.Block))
 		keyPos += 2
 	}
 	if a.NoAck {
@@ -345,7 +381,7 @@ func (c cmdable) XReadGroup(ctx context.Context, a *XReadGroupArgs) *XStreamSlic
 		keyPos++
 	}
 	if a.Claim > 0 {
-		args = append(args, "claim", int64(a.Claim/time.Millisecond))
+		args = append(args, "claim", formatMs(ctx, a.Claim))
 		keyPos += 2
 	}
 	args = append(args, "streams")
@@ -361,25 +397,8 @@ func (c cmdable) XReadGroup(ctx context.Context, a *XReadGroupArgs) *XStreamSlic
 	cmd.SetFirstKeyPos(keyPos)
 	_ = c(ctx, cmd)
 
-	// Record stream lag for each message (if command succeeded)
-	if cmd.Err() == nil {
-		streams := cmd.Val()
-		for _, stream := range streams {
-			for _, msg := range stream.Messages {
-				// Parse message ID to extract timestamp (format: "millisecondsTime-sequenceNumber")
-				if parts := strings.SplitN(msg.ID, "-", 2); len(parts) == 2 {
-					if timestampMs, err := strconv.ParseInt(parts[0], 10, 64); err == nil {
-						// Calculate lag (time since message was created)
-						messageTime := time.Unix(0, timestampMs*int64(time.Millisecond))
-						lag := time.Since(messageTime)
-						// Record lag metric
-						otel.RecordStreamLag(ctx, lag, nil, stream.Stream, a.Group, a.Consumer)
-					}
-				}
-			}
-		}
-	}
-
+	// Stream lag is recorded after the reply is read
+	// (baseClient.recordCommandSamples), on every execution path.
 	return cmd
 }
 
@@ -538,27 +557,27 @@ type XClaimArgs struct {
 }
 
 func (c cmdable) XClaim(ctx context.Context, a *XClaimArgs) *XMessageSliceCmd {
-	args := xClaimArgs(a)
+	args := xClaimArgs(ctx, a)
 	cmd := NewXMessageSliceCmd(ctx, args...)
 	_ = c(ctx, cmd)
 	return cmd
 }
 
 func (c cmdable) XClaimJustID(ctx context.Context, a *XClaimArgs) *StringSliceCmd {
-	args := xClaimArgs(a)
+	args := xClaimArgs(ctx, a)
 	args = append(args, "justid")
 	cmd := NewStringSliceCmd(ctx, args...)
 	_ = c(ctx, cmd)
 	return cmd
 }
 
-func xClaimArgs(a *XClaimArgs) []interface{} {
+func xClaimArgs(ctx context.Context, a *XClaimArgs) []interface{} {
 	args := make([]interface{}, 0, 5+len(a.Messages))
 	args = append(args,
 		"xclaim",
 		a.Stream,
 		a.Group, a.Consumer,
-		int64(a.MinIdle/time.Millisecond))
+		formatMs(ctx, a.MinIdle))
 	for _, id := range a.Messages {
 		args = append(args, id)
 	}
@@ -666,18 +685,21 @@ func (c cmdable) XTrimMinIDApproxMode(ctx context.Context, key string, minID str
 
 func (c cmdable) XInfoConsumers(ctx context.Context, key string, group string) *XInfoConsumersCmd {
 	cmd := NewXInfoConsumersCmd(ctx, key, group)
+	cmd.SetFirstKeyPos(2) // the key is not args[1]: route by it
 	_ = c(ctx, cmd)
 	return cmd
 }
 
 func (c cmdable) XInfoGroups(ctx context.Context, key string) *XInfoGroupsCmd {
 	cmd := NewXInfoGroupsCmd(ctx, key)
+	cmd.SetFirstKeyPos(2) // the key is not args[1]: route by it
 	_ = c(ctx, cmd)
 	return cmd
 }
 
 func (c cmdable) XInfoStream(ctx context.Context, key string) *XInfoStreamCmd {
 	cmd := NewXInfoStreamCmd(ctx, key)
+	cmd.SetFirstKeyPos(2) // the key is not args[1]: route by it
 	_ = c(ctx, cmd)
 	return cmd
 }
@@ -691,6 +713,7 @@ func (c cmdable) XInfoStreamFull(ctx context.Context, key string, count int) *XI
 		args = append(args, "count", count)
 	}
 	cmd := NewXInfoStreamFullCmd(ctx, args...)
+	cmd.SetFirstKeyPos(2) // the key is not args[1]: route by it
 	_ = c(ctx, cmd)
 	return cmd
 }
